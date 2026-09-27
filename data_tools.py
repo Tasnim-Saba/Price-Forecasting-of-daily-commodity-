@@ -19,7 +19,7 @@ from datetime import datetime     # timestamps written into logs, backups and th
 import json        # reading/writing the small file that lists the model's input column names
 
 import pandas as pd    # tables (DataFrames) - almost everything in this file is a pandas table
-import xgboost as xgb  # the machine-learning library that provides the forecasting model itself
+import lightgbm as lgb  # the machine-learning library that provides the forecasting model itself
 
 
 # ================================================================ SETTINGS YOU CAN CHANGE
@@ -32,12 +32,13 @@ UPLOADED_PATH = "data/processed/uploaded_monthly.csv"        # real monthly pric
 DISTRICT_PATH = "data/processed/district_prices_clean.csv"   # real YEARLY average price per district (straight from the DAM files)
 BACKUP_DIR = "data/backups"                                  # a copy of UPLOADED_PATH is saved here before every change, so "Undo" can restore it
 
-# The trained model is saved in XGBoost's own JSON format instead of Python's generic "pickle" format.
-# Two practical reasons: it is plain text, so it survives being zipped/emailed/copied without corruption
-# (pickle is a binary format that can break silently), and it can still be read even if the XGBoost version
-# that opens it later is not exactly the version that trained it.
-MODEL_PATH = "models/model1_forecast.json"          # the trained model itself
+# The trained model is saved in LightGBM's own plain-text model format instead of Python's generic "pickle"
+# format. Two practical reasons: it is plain text, so it survives being zipped/emailed/copied without
+# corruption (pickle is a binary format that can break silently), and it can still be read even if the
+# LightGBM version that opens it later is not exactly the version that trained it.
+MODEL_PATH = "models/model1_forecast.txt"           # the trained model itself
 FEATURES_PATH = "models/model1_features.json"       # the exact list (and order) of input columns the model expects
+MODEL_META_PATH = "models/model1_meta.json"         # records the last month this model has already learned the real price for (see evaluate_current_model)
 MODEL_BACKUP_DIR = "models/backups"                 # the previous model is copied here before a retrain replaces it
 TRAINING_LOG = "models/training_log.csv"            # one row per retrain, so accuracy over time can be tracked
 
@@ -676,12 +677,14 @@ def points_leaderboard(top_n=10):
 #   commodity_<Commodity>     others - this "one-hot" encoding lets a SINGLE model be shared across every
 #                             district and commodity, rather than training hundreds of separate tiny models
 #
-# The model itself is XGBoost: a "gradient-boosted trees" model. In plain terms, it is a sequence of many
+# The model itself is LightGBM: a "gradient-boosted trees" model. In plain terms, it is a sequence of many
 # small decision trees (n_estimators=200 of them below), where each new tree is trained specifically to
 # correct the mistakes the trees before it were still making, and the final prediction is the combined
 # result of all of them together. It is a strong, fast, and easy-to-explain default choice for exactly this
-# kind of "structured numbers in a table" problem - and unlike some other tree-based methods it comes with
-# very fast prediction, which matters here because forecast_series calls the model once per future month.
+# kind of "structured numbers in a table" problem - LightGBM in particular grows each tree leaf-by-leaf
+# (picking whichever leaf reduces error the most next, rather than expanding a whole level at a time),
+# which tends to reach a given accuracy with fewer, smaller trees, and it comes with very fast prediction,
+# which matters here because forecast_series calls the model once per future month.
 
 
 def build_training_table(monthly):
@@ -706,48 +709,88 @@ def build_training_table(monthly):
 
 
 def _new_model():
-    """Creates a fresh, untrained XGBoost model with the settings used everywhere in this file.
+    """Creates a fresh, untrained LightGBM model with the settings used everywhere in this file.
 
     n_estimators=200    how many small decision trees are combined together (more trees can capture more
                          detail, but also risk overfitting and take longer to train/predict)
     max_depth=4          how many yes/no questions deep each individual tree is allowed to go - kept
                          shallow on purpose, since a market-price dataset this size does not have enough
                          signal to justify deep, highly specific trees (they would just memorise noise)
+    num_leaves=16        LightGBM grows trees leaf-by-leaf rather than level-by-level, so max_depth alone
+                         does not fully bound a tree's size the way it does for a level-wise grower - this
+                         caps the leaf count at what a fully-grown depth-4 tree would have anyway (2^4),
+                         so the two settings agree rather than one silently overriding the other
     learning_rate=0.05    how much each new tree is allowed to correct the ones before it - a smaller value
                          means slower, steadier learning, which tends to generalise better than large,
                          aggressive corrections
     random_state=42      fixes the "random" parts of training (how the trees are built) to a specific seed,
                          so training on the exact same data twice always produces the exact same model -
                          useful for reproducibility and for the tests in tests/test_project.py
+    verbosity=-1          silences LightGBM's own training log messages, which would otherwise print to the
+                         console/notebook output on every fit() call - purely cosmetic, no effect on training
     """
-    return xgb.XGBRegressor(n_estimators=200, max_depth=4, learning_rate=0.05, random_state=42)
+    return lgb.LGBMRegressor(n_estimators=200, max_depth=4, num_leaves=16, learning_rate=0.05,
+                             random_state=42, verbosity=-1)
 
 
-def save_model(model, features, model_path=MODEL_PATH, features_path=FEATURES_PATH):
-    """Writes a trained model and its exact list of expected input columns to disk."""
+def save_model(model, features, trained_through=None, model_path=None, features_path=None, meta_path=None):
+    """Writes a trained model and its exact list of expected input columns to disk.
+
+    `trained_through`, if given, is the last month whose real price this model already learned during
+    training (see train_candidate: because a row's target is the FOLLOWING month's price, a model trained
+    on data up to month M has already learned month M+1's actual price as a training label - so
+    trained_through is one month past the last input row, not the last input row itself). This is recorded
+    so evaluate_current_model() can tell, later, which months are genuinely unseen by this specific model.
+
+    model_path/features_path/meta_path default to the module-level MODEL_PATH/FEATURES_PATH/MODEL_META_PATH
+    - resolved here, inside the function, rather than as literal default argument values, so that tests (or
+    anything else) that monkeypatch those module-level paths are actually respected. A default argument
+    value is only ever evaluated once, when the function is defined, so writing `model_path=MODEL_PATH`
+    directly in the signature would silently keep using the ORIGINAL path forever, even after a monkeypatch
+    changes the module-level MODEL_PATH - exactly the kind of mistake that once caused a real project file
+    to be overwritten during testing.
+    """
+    model_path = MODEL_PATH if model_path is None else model_path
+    features_path = FEATURES_PATH if features_path is None else features_path
+    meta_path = MODEL_META_PATH if meta_path is None else meta_path
     os.makedirs(os.path.dirname(model_path) or ".", exist_ok=True)
-    model.save_model(model_path)                                  # XGBoost's own .save_model() writes the JSON format described near MODEL_PATH above
+    booster = model.booster_ if hasattr(model, "booster_") else model   # a freshly-fitted LGBMRegressor exposes its trained Booster this way; a Booster already loaded via load_model() IS the booster, and has no .booster_ of its own
+    booster.save_model(model_path)                                # writes the plain-text format described near MODEL_PATH above
     with open(features_path, "w", encoding="utf-8") as f:
         json.dump(list(features), f, indent=1)                     # the column names AND their order both matter - see load_model below
+    if trained_through is not None:
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump({"trained_through": pd.Timestamp(trained_through).strftime("%Y-%m-%d")}, f, indent=1)
 
 
-def load_model(model_path=MODEL_PATH, features_path=FEATURES_PATH):
+def load_model_trained_through(meta_path=None):
+    """The last month the currently installed model has already learned the real price for, or None if
+    that was never recorded (a model installed before this tracking existed). See save_model()."""
+    meta_path = MODEL_META_PATH if meta_path is None else meta_path
+    if not os.path.exists(meta_path):
+        return None
+    with open(meta_path, encoding="utf-8") as f:
+        return pd.Timestamp(json.load(f)["trained_through"])
+
+
+def load_model(model_path=None, features_path=None):
     """Loads a trained model and its feature list back from disk. Returns (model, feature_columns).
     Raises ValueError with a message that is safe to show directly in the app if a file is missing,
     unreadable, or does not match its own feature list (which would mean the two files got out of sync -
     for example if only one of the pair was copied somewhere)."""
+    model_path = MODEL_PATH if model_path is None else model_path
+    features_path = FEATURES_PATH if features_path is None else features_path
     for path in (model_path, features_path):
         if not os.path.exists(path):
             raise ValueError(f"'{path}' is missing. Run notebooks/02_train_forecast_model.ipynb to create it.")
     try:
-        model = _new_model()                 # XGBoost's load_model fills in an existing model object - it needs one with the same settings first
-        model.load_model(model_path)
+        model = lgb.Booster(model_file=model_path)   # loads the plain-text model file back into a ready-to-predict object
         with open(features_path, encoding="utf-8") as f:
             features = json.load(f)
     except Exception as error:
         raise ValueError(f"The model files could not be read ({type(error).__name__}). They may have been damaged "
                          "while copying. Run notebooks/02_train_forecast_model.ipynb to rebuild them.") from error
-    if model.n_features_in_ != len(features):
+    if model.num_feature() != len(features):
         raise ValueError("The model and its list of input columns do not match. "
                          "Run notebooks/02_train_forecast_model.ipynb to rebuild them.")
     return model, features
@@ -782,7 +825,7 @@ def train_candidate(monthly, test_months=3):
 
     is_test = table["date"].isin(months[-test_months:])               # True for rows in the held-out "exam" months
     # pd.get_dummies turns the single "location" and "commodity" text columns into many 0/1 columns (one
-    # per district, one per commodity) - this is the "one-hot encoding" mentioned above; XGBoost (like most
+    # per district, one per commodity) - this is the "one-hot encoding" mentioned above; LightGBM (like most
     # ML models) needs numbers, not text, as its input.
     enc = pd.get_dummies(table, columns=["location", "commodity"])
     feature_cols = [c for c in enc.columns if c not in ("date", "target_next_month", "source")]
@@ -799,6 +842,7 @@ def train_candidate(monthly, test_months=3):
     return {
         "model": final_model,
         "features": feature_cols,
+        "trained_through": data["date"].max(),   # the last calendar month whose real price final_model has already learned (see save_model's docstring)
         "metrics": {
             "rows": int(len(table)),
             "series": int(table.groupby(["location", "commodity"]).ngroups),
@@ -819,14 +863,31 @@ def evaluate_current_model(monthly, model, features, test_months=3):
     answers a different question than train_candidate does: train_candidate asks "would a freshly retrained
     model do better than the baseline?", while this asks "how accurate is the model that is actually running
     right now?" - which is what the Admin > Results tab reports as the app's current accuracy.
+
+    Getting this right requires knowing which months the live model has NOT already seen. A model that was
+    trained on every month up to and including month M (the normal case: train_candidate's final_model,
+    the one install_model actually saves, is always trained on everything available) has already learned
+    month M's real price as a training label - testing it on month M again would just measure how well it
+    memorised that label, not genuine accuracy on unseen data. So this function only ever tests on months
+    STRICTLY AFTER the live model's own recorded training cutoff (load_model_trained_through) - never just
+    "the last few calendar months" regardless of whether the model already learned them.
     """
+    trained_through = load_model_trained_through()
+    if trained_through is None:
+        raise ValueError("This model was installed before its training cutoff was recorded, so it isn't "
+                         "possible to tell which months it has already learned from. Retrain once "
+                         "(Admin -> Retrain model) to enable an honest accuracy check going forward.")
+
     data = monthly[monthly["date"] <= current_month_start()]
     table = build_training_table(data)
-    months = sorted(table["date"].drop_duplicates())
-    if len(table) < 50 or len(months) < test_months + 1:
-        raise ValueError("Not enough data yet to evaluate the current model.")
+    unseen_months = sorted(m for m in table["date"].drop_duplicates() if m > trained_through)
+    if len(table) < 50 or len(unseen_months) < test_months:
+        raise ValueError(f"The current model was already trained through {trained_through:%Y-%m}, and only "
+                         f"{len(unseen_months)} month(s) of data exist after that - not enough for a genuine "
+                         f"held-out check yet. This is expected right after a retrain; check back once more "
+                         f"months of data exist, or upload real data to speed that up.")
 
-    is_test = table["date"].isin(months[-test_months:])
+    is_test = table["date"].isin(unseen_months[-test_months:])
     enc = pd.get_dummies(table, columns=["location", "commodity"])
     # The held-out months might not happen to include every single district or commodity, so pd.get_dummies
     # on just this slice could be missing a location_/commodity_ column the model still expects as an input.
@@ -863,7 +924,7 @@ def install_model(candidate):
     for path in (MODEL_PATH, FEATURES_PATH):
         if os.path.exists(path):
             shutil.copy(path, folder)              # back up BEFORE overwriting, same safety pattern as save_upload()
-    save_model(candidate["model"], candidate["features"])
+    save_model(candidate["model"], candidate["features"], trained_through=candidate.get("trained_through"))
 
     m = candidate["metrics"]
     entry = pd.DataFrame([{

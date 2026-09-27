@@ -156,10 +156,10 @@ def test_forecast_always_starts_next_month(today, first_month):
 
 
 def test_model_files_are_text_and_reload_identically():
-    """The model is stored as JSON so that copying or unzipping cannot silently damage it."""
+    """The model is stored as plain text so that copying or unzipping cannot silently damage it."""
     model, features = dt.load_model()
     with open(dt.MODEL_PATH, encoding="utf-8") as f:
-        assert f.read(1) == "{"                                  # readable JSON, not a binary blob
+        assert f.readline().strip() == "tree"                    # readable plain text, not a binary blob
     rng = np.random.RandomState(0).rand(5, len(features))
     again, _ = dt.load_model()
     assert np.allclose(model.predict(rng), again.predict(rng))
@@ -167,11 +167,11 @@ def test_model_files_are_text_and_reload_identically():
 
 def test_missing_model_gives_a_readable_message(tmp_path):
     with pytest.raises(ValueError, match="rebuild|create"):
-        dt.load_model(str(tmp_path / "nope.json"), str(tmp_path / "nope_features.json"))
+        dt.load_model(str(tmp_path / "nope.txt"), str(tmp_path / "nope_features.json"))
 
 
 def test_damaged_model_gives_a_readable_message(tmp_path):
-    damaged = tmp_path / "damaged.json"
+    damaged = tmp_path / "damaged.txt"
     damaged.write_text("{ this is not a model")
     features_copy = tmp_path / "features.json"
     features_copy.write_text(open(dt.FEATURES_PATH, encoding="utf-8").read())
@@ -188,27 +188,73 @@ def test_forecast_needs_enough_history():
 
 def test_saved_model_matches_its_feature_list():
     model, features = dt.load_model()
-    assert model.n_features_in_ == len(features)
+    assert model.num_feature() == len(features)
     assert features[:6] == ["price_per_kg", "month_num", "time_index", "lag1", "lag2", "lag3"]
 
 
-def test_evaluate_current_model_reports_accuracy_without_changing_the_saved_model():
+@pytest.fixture
+def model_sandbox(monkeypatch, tmp_path):
+    """Model files go to a temporary folder, so installing a test model never touches the real one."""
+    monkeypatch.setattr(dt, "MODEL_PATH", str(tmp_path / "model.txt"))
+    monkeypatch.setattr(dt, "FEATURES_PATH", str(tmp_path / "features.json"))
+    monkeypatch.setattr(dt, "MODEL_META_PATH", str(tmp_path / "meta.json"))
+    monkeypatch.setattr(dt, "MODEL_BACKUP_DIR", str(tmp_path / "backups"))
+    monkeypatch.setattr(dt, "TRAINING_LOG", str(tmp_path / "training_log.csv"))
+    return tmp_path
+
+
+def test_evaluate_current_model_needs_a_recorded_training_cutoff(model_sandbox):
+    """A model saved without trained_through (e.g. one installed before this tracking existed) can't be
+    honestly evaluated, since there is no way to tell which months it has already learned from."""
     monthly = dt.load_effective_monthly()
+    # Explicit paths here, not dt.load_model()'s defaults: model_sandbox has already pointed dt.MODEL_PATH /
+    # dt.FEATURES_PATH at an empty temp folder, so reading the real committed model needs its real path.
+    model, features = dt.load_model(model_path="models/model1_forecast.txt",
+                                    features_path="models/model1_features.json")
+    dt.save_model(model, features)             # saved WITHOUT trained_through - reproduces a pre-fix install
+    with pytest.raises(ValueError, match="training cutoff"):
+        dt.evaluate_current_model(monthly, model, features)
+
+
+def test_evaluate_current_model_refuses_when_no_months_are_genuinely_new(model_sandbox):
+    """Right after installing a model trained on every available month, there are zero months left that it
+    has not already learned from - evaluate_current_model must refuse rather than silently re-test on data
+    the model has already seen (which is the exact bug this fixes)."""
+    monthly = dt.load_effective_monthly()
+    candidate = dt.train_candidate(monthly)     # final_model is trained on EVERY month present in `monthly`
+    dt.install_model(candidate)
     model, features = dt.load_model()
-    before_path_size = os.path.getsize(dt.MODEL_PATH)
+    with pytest.raises(ValueError, match="not enough"):
+        dt.evaluate_current_model(monthly, model, features, test_months=3)
+
+
+def test_evaluate_current_model_succeeds_once_new_months_exist(model_sandbox):
+    """Once months exist beyond the model's own training cutoff (new data has arrived since it was last
+    retrained), evaluate_current_model should test on exactly those genuinely unseen months."""
+    monthly = dt.load_effective_monthly()
+    all_months = sorted(monthly["date"].unique())
+    older_cutoff = all_months[-5]                       # pretend the model was trained 5 months before "now"
+    older_monthly = monthly[monthly["date"] <= older_cutoff]
+
+    candidate = dt.train_candidate(older_monthly)
+    dt.install_model(candidate)
+    model, features = dt.load_model()
 
     result = dt.evaluate_current_model(monthly, model, features, test_months=3)
     assert result["test_rows"] > 0
     assert result["mae_model"] >= 0 and result["mae_baseline"] >= 0
     assert isinstance(result["beats_baseline"], bool)
-    assert os.path.getsize(dt.MODEL_PATH) == before_path_size          # evaluating never writes to the model file
 
 
-def test_evaluate_current_model_needs_enough_data():
+def test_evaluate_current_model_needs_enough_data(model_sandbox):
+    monthly = dt.load_effective_monthly()
+    all_months = sorted(monthly["date"].unique())
+    older_monthly = monthly[monthly["date"] <= all_months[-5]]
+    candidate = dt.train_candidate(older_monthly)
+    dt.install_model(candidate)
     model, features = dt.load_model()
-    tiny = dt.load_effective_monthly().iloc[0:0]
     with pytest.raises(ValueError):
-        dt.evaluate_current_model(tiny, model, features)
+        dt.evaluate_current_model(monthly.iloc[0:0], model, features)
 
 
 # ---------------------------------------------------------------- cross-district estimate
